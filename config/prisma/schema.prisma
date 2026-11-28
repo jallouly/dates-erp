@@ -1,0 +1,947 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// SQLite has no native enum support in Prisma, so enum-like fields below are
+// plain String columns. Valid values are enforced in TypeScript — see
+// src/lib/enums.ts for the canonical value lists and zod schemas.
+
+// --- People & accounts -------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  role         String
+  workerId     String?  @unique
+  worker       Worker?  @relation(fields: [workerId], references: [id])
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  approvalsRequested    ApprovalRequest[]     @relation("requestedBy")
+  approvalsDecided      ApprovalRequest[]     @relation("decidedBy")
+  auditLogs             AuditLog[]
+  tasks                 Task[]
+  chatMessages          ChatMessage[]
+  requisitionsRequested MaterialRequisition[] @relation("requisitionRequestedBy")
+  requisitionsFulfilled MaterialRequisition[] @relation("requisitionFulfilledBy")
+  dispatchOrdersCreated DispatchOrder[]       @relation("dispatchCreatedBy")
+  dispatchOrdersUpdated DispatchOrder[]       @relation("dispatchUpdatedBy")
+}
+
+model Agent {
+  id           String   @id @default(cuid())
+  name         String
+  phone        String?
+  // Employee-id prefix for workers sourced via this agency (e.g. "SHM" for
+  // Sham), Super-assigned, unique. "Company" source doesn't need an Agent
+  // row — see COMPANY_EMPLOYEE_ID_PREFIX in src/lib/enums.ts.
+  codePrefix   String   @unique
+  nextSequence Int      @default(1)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  workers         Worker[]
+  agentStatements AgentStatement[]
+}
+
+model Department {
+  id     String  @id @default(cuid())
+  name   String  @unique
+  active Boolean @default(true)
+
+  workers Worker[]
+}
+
+model Position {
+  id     String  @id @default(cuid())
+  name   String  @unique
+  active Boolean @default(true)
+
+  workers Worker[]
+}
+
+model Worker {
+  id             String     @id @default(cuid())
+  // Auto-generated (never user-typed): {prefix}{seq:03d} — EMP for Company,
+  // or the sourcing Agent's codePrefix. See src/lib/workerId.ts.
+  employeeId     String     @unique
+  name           String
+  departmentId   String
+  department     Department @relation(fields: [departmentId], references: [id])
+  positionId     String
+  position       Position   @relation(fields: [positionId], references: [id])
+  employmentType String
+  agentId        String?
+  agent          Agent?     @relation(fields: [agentId], references: [id])
+  salaryType     String
+  monthlySalary  Float?
+  dailyRate      Float?
+  commissionPct  Float?
+  phone          String?
+  joinDate       DateTime
+  // Fixed per worker (no per-day override) — DAY | NIGHT | MIDSHIFT.
+  shift          String
+  active         Boolean    @default(true)
+  createdAt      DateTime   @default(now())
+
+  user                User?
+  attendance          Attendance[]
+  payslips            Payslip[]
+  sales               Sale[]
+  customers           Customer[]
+  sortingEntryWorkers SortingEntryWorker[]
+}
+
+// --- Locations / partners -----------------------------------------------
+
+model Location {
+  id      String  @id @default(cuid())
+  name    String
+  type    String
+  address String?
+  active  Boolean @default(true)
+
+  batches          Batch[]
+  stock            Stock[]
+  stockMovements   StockMovement[]
+  purchases        Purchase[]
+  materialReceipts MaterialReceipt[]
+  sortingEntries   SortingEntry[]
+  packingEntries   PackingEntry[]
+  sales            Sale[]
+  deliveries       Delivery[]
+  transfersFrom    Transfer[]        @relation("transferFrom")
+  transfersTo      Transfer[]        @relation("transferTo")
+  stockCounts      StockCount[]
+  returnsRestocked Return[]
+}
+
+model Supplier {
+  id         String  @id @default(cuid())
+  // Auto-generated (SUP0001, SUP0002...), unique, never reused — see
+  // src/lib/sequentialId.ts.
+  supplierId String  @unique
+  name       String
+  phone      String?
+  // Free text on purpose (e.g. "Dates", "Cartons", "Packaging") — the set of
+  // categories isn't fixed/enumerated anywhere else in the app.
+  category   String?
+  active     Boolean @default(true)
+
+  purchases        Purchase[]
+  materialReceipts MaterialReceipt[]
+  returns          Return[]
+}
+
+model Customer {
+  id               String  @id @default(cuid())
+  // Auto-generated (CUS0001, CUS0002...), unique, never reused — see
+  // src/lib/sequentialId.ts.
+  customerId       String  @unique
+  name             String
+  phone            String?
+  notes            String?
+  // Owning salesman (nullable — null = house account handled directly by
+  // Office, not scoped into any individual salesman's customer list).
+  salesmanWorkerId String?
+  salesman         Worker? @relation(fields: [salesmanWorkerId], references: [id])
+  active           Boolean @default(true)
+
+  sales   Sale[]
+  returns Return[]
+}
+
+// --- Retail returns (v2) ---------------------------------------------------
+
+model Retailer {
+  id     String  @id @default(cuid())
+  name   String  @unique
+  active Boolean @default(true)
+
+  branches RetailerBranch[]
+}
+
+model RetailerBranch {
+  id         String   @id @default(cuid())
+  retailerId String
+  retailer   Retailer @relation(fields: [retailerId], references: [id])
+  name       String
+  address    String?
+  active     Boolean  @default(true)
+
+  returns Return[]
+
+  @@unique([retailerId, name])
+}
+
+// --- Catalog (Super office only) ----------------------------------------
+
+model RawType {
+  id             String  @id @default(cuid())
+  name           String
+  code           String  @unique
+  cartonWeightKg Float   @default(25)
+  minStock       Float   @default(0)
+  active         Boolean @default(true)
+
+  batches              Batch[]
+  stock                Stock[]
+  stockMovements       StockMovement[]
+  purchases            Purchase[]
+  sortingEntries       SortingEntry[]
+  materialRequisitions MaterialRequisition[]
+  dispatchOrderLines   DispatchOrderLine[]
+}
+
+// A date variety (e.g. "Ajwa", "Safawi"), Super-managed. Grades live on
+// SortedType underneath it — see SortedType.grade.
+model DateVariety {
+  id   String @id @default(cuid())
+  name String @unique
+  // Shared by every grade under this variety (spec change: code identifies
+  // the variety, not the individual grade — "Ajwa AA" and "Ajwa BB" share
+  // one code). Nullable so existing varieties from before this field existed
+  // don't break the migration; assign one via the Varieties edit row.
+  code   String? @unique
+  active Boolean @default(true)
+
+  sortedTypes SortedType[]
+}
+
+model SortedType {
+  id             String      @id @default(cuid())
+  varietyId      String
+  variety        DateVariety @relation(fields: [varietyId], references: [id])
+  // e.g. "VIP", "A", "AA", "M (1)", "M (2)" — distinct quality tiers, unique
+  // per variety (not globally — "AA" can exist under both Ajwa and Safawi).
+  grade          String
+  // Denormalized "{variety.name} {grade}" (e.g. "Ajwa VIP"), kept in sync by
+  // the catalog write path. Kept so the many existing call sites that read
+  // sortedType.name for display don't all need touching for this change.
+  name           String
+  cartonWeightKg Float       @default(20)
+  sellableBulk   Boolean     @default(false)
+  minStock       Float       @default(0)
+  active         Boolean     @default(true)
+
+  batches            Batch[]
+  stock              Stock[]
+  stockMovements     StockMovement[]
+  sortingOutputs     SortingOutput[]
+  packingEntries     PackingEntry[]
+  saleLines          SaleLine[]
+  dispatchOrderLines DispatchOrderLine[]
+
+  @@unique([varietyId, grade])
+}
+
+// A consumer box format (e.g. "500g Box") — defined once, shared by every
+// item packed into that size. Packaging specs live here, not per item.
+model BoxSize {
+  id                   String  @id @default(cuid())
+  name                 String  @unique
+  netWeightPerBoxKg    Float
+  boxesPerMasterCarton Int
+  shelfLifeMonths      Int
+  active               Boolean @default(true)
+
+  productModels ProductModel[]
+  materials     Material[]
+}
+
+model ProductModel {
+  id                    String  @id @default(cuid())
+  name                  String
+  sku                   String  @unique
+  boxSizeId             String
+  boxSize               BoxSize @relation(fields: [boxSizeId], references: [id])
+  minStockMasterCartons Float   @default(0)
+  active                Boolean @default(true)
+
+  bomLines           BomLine[]
+  batches            Batch[]
+  stock              Stock[]
+  stockMovements     StockMovement[]
+  packingEntries     PackingEntry[]
+  saleLines          SaleLine[]
+  dispatchOrderLines DispatchOrderLine[]
+}
+
+// Groups packing-material variants that share an item name (e.g. "Master
+// Carton") but differ by size/variety — only used for PACKING_MATERIAL kind;
+// CONSUMABLEs stay flat (Material.itemId null), matching how they're already
+// added inline without Catalog/Super gatekeeping.
+model MaterialItem {
+  id     String  @id @default(cuid())
+  name   String  @unique
+  active Boolean @default(true)
+
+  materials Material[]
+}
+
+model Material {
+  id      String        @id @default(cuid())
+  itemId  String?
+  item    MaterialItem? @relation(fields: [itemId], references: [id])
+  // Only meaningful when itemId is set — e.g. size "1 kg", variety "Royal
+  // Ajwa Red". Left null for flat/simple materials and all CONSUMABLEs.
+  size    String?
+  variety String?
+  // Which Box Size this material variant is used for, if any — lets a BOM's
+  // "add line" picker filter to only materials that actually belong to that
+  // product's box size, instead of every material in the catalog. Left null
+  // for flat/simple materials and CONSUMABLEs (always offered everywhere).
+  boxSizeId String?
+  boxSize   BoxSize? @relation(fields: [boxSizeId], references: [id])
+  // Denormalized display name — "{item.name} — {size} — {variety}" when
+  // itemId is set, otherwise whatever was typed (matches the SortedType.name
+  // / BoxSize precedent so the ~20 existing display call sites don't need
+  // to change).
+  name     String
+  // PACKING_MATERIAL (Super-controlled, tied to a ProductModel's BOM) or
+  // CONSUMABLE (v2 — general supplies, addable on the fly by Purchasing/
+  // Office without Super gatekeeping). See STOCK_ITEM_KINDS in enums.ts.
+  kind     String  @default("PACKING_MATERIAL")
+  unit     String  @default("piece")
+  minStock Float   @default(0)
+  active   Boolean @default(true)
+
+  bomLines             BomLine[]
+  stock                Stock[]
+  stockMovements       StockMovement[]
+  materialReceipts     MaterialReceipt[]
+  packingDamaged       PackingDamaged[]
+  materialRequisitions MaterialRequisition[]
+
+  @@unique([itemId, size, variety])
+}
+
+model BomLine {
+  id             String       @id @default(cuid())
+  productModelId String
+  productModel   ProductModel @relation(fields: [productModelId], references: [id])
+  materialId     String
+  material       Material     @relation(fields: [materialId], references: [id])
+  quantity       Float
+  basis          String
+
+  @@unique([productModelId, materialId])
+}
+
+// --- Batches & traceability ----------------------------------------------
+
+model Batch {
+  id   String @id @default(cuid())
+  code String @unique
+  kind String
+
+  rawTypeId      String?
+  rawType        RawType?      @relation(fields: [rawTypeId], references: [id])
+  sortedTypeId   String?
+  sortedType     SortedType?   @relation(fields: [sortedTypeId], references: [id])
+  productModelId String?
+  productModel   ProductModel? @relation(fields: [productModelId], references: [id])
+
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id])
+
+  supplierId  String?
+  receiveDate DateTime?
+
+  productionDate DateTime?
+  expiryDate     DateTime?
+
+  createdAt DateTime @default(now())
+
+  stock          Stock[]
+  stockMovements StockMovement[]
+
+  childLinks  BatchLink[] @relation("parentBatch")
+  parentLinks BatchLink[] @relation("childBatch")
+
+  purchase            Purchase?
+  sortingOutputs      SortingOutput[]
+  packingEntry        PackingEntry?
+  packingConsumptions PackingEntrySortedBatch[]
+}
+
+model BatchLink {
+  id            String @id @default(cuid())
+  parentBatchId String
+  parentBatch   Batch  @relation("parentBatch", fields: [parentBatchId], references: [id])
+  childBatchId  String
+  childBatch    Batch  @relation("childBatch", fields: [childBatchId], references: [id])
+
+  @@unique([parentBatchId, childBatchId])
+}
+
+// --- Stock ------------------------------------------------------------
+
+model Stock {
+  id       String @id @default(cuid())
+  itemKind String
+
+  rawTypeId      String?
+  rawType        RawType?      @relation(fields: [rawTypeId], references: [id])
+  sortedTypeId   String?
+  sortedType     SortedType?   @relation(fields: [sortedTypeId], references: [id])
+  productModelId String?
+  productModel   ProductModel? @relation(fields: [productModelId], references: [id])
+  materialId     String?
+  material       Material?     @relation(fields: [materialId], references: [id])
+
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id])
+
+  batchId String?
+  batch   Batch?  @relation(fields: [batchId], references: [id])
+
+  onHand   Float @default(0)
+  reserved Float @default(0)
+
+  updatedAt DateTime @updatedAt
+
+  @@unique([itemKind, rawTypeId, sortedTypeId, productModelId, materialId, locationId, batchId])
+}
+
+model StockMovement {
+  id       String @id @default(cuid())
+  itemKind String
+  reason   String
+
+  rawTypeId      String?
+  rawType        RawType?      @relation(fields: [rawTypeId], references: [id])
+  sortedTypeId   String?
+  sortedType     SortedType?   @relation(fields: [sortedTypeId], references: [id])
+  productModelId String?
+  productModel   ProductModel? @relation(fields: [productModelId], references: [id])
+  materialId     String?
+  material       Material?     @relation(fields: [materialId], references: [id])
+
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id])
+
+  batchId String?
+  batch   Batch?  @relation(fields: [batchId], references: [id])
+
+  qtyDelta Float
+
+  sourceDocType String
+  sourceDocId   String
+
+  createdByUserId String
+  note            String?
+  createdAt       DateTime @default(now())
+}
+
+// --- Purchasing ---------------------------------------------------------
+
+model Purchase {
+  id              String   @id @default(cuid())
+  supplierId      String
+  supplier        Supplier @relation(fields: [supplierId], references: [id])
+  rawTypeId       String
+  rawType         RawType  @relation(fields: [rawTypeId], references: [id])
+  cartons         Float
+  receiveDate     DateTime
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+  notes           String?
+  batchId         String   @unique
+  batch           Batch    @relation(fields: [batchId], references: [id])
+  createdByUserId String
+  createdAt       DateTime @default(now())
+}
+
+model MaterialReceipt {
+  id              String    @id @default(cuid())
+  materialId      String
+  material        Material  @relation(fields: [materialId], references: [id])
+  quantity        Float
+  supplierId      String?
+  supplier        Supplier? @relation(fields: [supplierId], references: [id])
+  locationId      String
+  location        Location  @relation(fields: [locationId], references: [id])
+  date            DateTime
+  createdByUserId String
+  createdAt       DateTime  @default(now())
+}
+
+// --- Sorting -------------------------------------------------------------
+
+model SortingEntry {
+  id              String   @id @default(cuid())
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+  rawTypeId       String
+  rawType         RawType  @relation(fields: [rawTypeId], references: [id])
+  rawBatchId      String
+  cartonsTaken    Float
+  lossKg          Float
+  yieldPct        Float
+  createdByUserId String
+  createdAt       DateTime @default(now())
+
+  outputs SortingOutput[]
+  workers SortingEntryWorker[]
+}
+
+// v2: cartons-sorted breakdown per employee on a sorting entry. Purely a
+// productivity record — does not itself move stock (the SortingEntry/
+// SortingOutput movements already cover that).
+model SortingEntryWorker {
+  id             String       @id @default(cuid())
+  sortingEntryId String
+  sortingEntry   SortingEntry @relation(fields: [sortingEntryId], references: [id])
+  workerId       String
+  worker         Worker       @relation(fields: [workerId], references: [id])
+  cartons        Float
+}
+
+model SortingOutput {
+  id             String       @id @default(cuid())
+  sortingEntryId String
+  sortingEntry   SortingEntry @relation(fields: [sortingEntryId], references: [id])
+  sortedTypeId   String
+  sortedType     SortedType   @relation(fields: [sortedTypeId], references: [id])
+  cartons        Float
+  sortedBatchId  String       @unique
+  sortedBatch    Batch        @relation(fields: [sortedBatchId], references: [id])
+}
+
+// --- Packing --------------------------------------------------------------
+
+model PackingEntry {
+  id                    String       @id @default(cuid())
+  locationId            String
+  location              Location     @relation(fields: [locationId], references: [id])
+  productModelId        String
+  productModel          ProductModel @relation(fields: [productModelId], references: [id])
+  // Which grade this specific run consumed — the packer picks it at packing
+  // time (the product model itself no longer fixes one grade; the same
+  // finished item can be packed from whichever grade is in stock/chosen).
+  sortedTypeId          String
+  sortedType            SortedType   @relation(fields: [sortedTypeId], references: [id])
+  // v2: kept for historical entries made before FEFO auto-allocation
+  // shipped; new entries leave this null and use `sortedBatches` instead,
+  // since consumption can now span multiple sorted batches in one entry.
+  sortedBatchId         String?
+  cartonsUsed           Float
+  masterCartonsProduced Float
+  // cartonsProduced * ProductModel.boxesPerMasterCarton — the real unit
+  // Finished Goods stock/sales/delivery transact in as of v2.
+  packetsProduced       Float
+  productionDate        DateTime
+  finishedBatchId       String       @unique
+  finishedBatch         Batch        @relation(fields: [finishedBatchId], references: [id])
+  wasteKg               Float
+  wasteFlagged          Boolean      @default(false)
+  createdByUserId       String
+  createdAt             DateTime     @default(now())
+
+  damaged       PackingDamaged[]
+  sortedBatches PackingEntrySortedBatch[]
+}
+
+// v2: which sorted batches (and how many cartons from each) fed a packing
+// entry — needed now that consumption is FEFO-allocated across batches
+// instead of picked from a single one. BatchLink already captures the
+// FIN<-SRT traceability edge (one row per batch here); this table adds the
+// quantity-per-batch detail BatchLink doesn't carry.
+model PackingEntrySortedBatch {
+  id             String       @id @default(cuid())
+  packingEntryId String
+  packingEntry   PackingEntry @relation(fields: [packingEntryId], references: [id])
+  sortedBatchId  String
+  sortedBatch    Batch        @relation(fields: [sortedBatchId], references: [id])
+  cartons        Float
+}
+
+model PackingDamaged {
+  id             String       @id @default(cuid())
+  packingEntryId String
+  packingEntry   PackingEntry @relation(fields: [packingEntryId], references: [id])
+  materialId     String
+  material       Material     @relation(fields: [materialId], references: [id])
+  quantity       Float
+}
+
+// --- Sales ------------------------------------------------------------
+
+model Sale {
+  id               String    @id @default(cuid())
+  customerId       String
+  customer         Customer  @relation(fields: [customerId], references: [id])
+  salesmanWorkerId String?
+  salesman         Worker?   @relation(fields: [salesmanWorkerId], references: [id])
+  locationId       String
+  location         Location  @relation(fields: [locationId], references: [id])
+  status           String    @default("RESERVED")
+  createdByUserId  String
+  createdAt        DateTime  @default(now())
+  deliveredAt      DateTime?
+  cancelledAt      DateTime?
+
+  lines    SaleLine[]
+  delivery Delivery?
+  returns  Return[]
+}
+
+model SaleLine {
+  id             String        @id @default(cuid())
+  saleId         String
+  sale           Sale          @relation(fields: [saleId], references: [id])
+  kind           String
+  productModelId String?
+  productModel   ProductModel? @relation(fields: [productModelId], references: [id])
+  sortedTypeId   String?
+  sortedType     SortedType?   @relation(fields: [sortedTypeId], references: [id])
+  quantity       Float
+  unitPrice      Float
+
+  deliveryLines DeliveryLine[]
+  returnLines   ReturnLine[]
+}
+
+// --- Logistics ----------------------------------------------------------
+
+model Delivery {
+  id                String   @id @default(cuid())
+  saleId            String   @unique
+  sale              Sale     @relation(fields: [saleId], references: [id])
+  locationId        String
+  location          Location @relation(fields: [locationId], references: [id])
+  deliveredByUserId String
+  deliveredAt       DateTime @default(now())
+  notes             String?
+
+  lines DeliveryLine[]
+}
+
+model DeliveryLine {
+  id         String   @id @default(cuid())
+  deliveryId String
+  delivery   Delivery @relation(fields: [deliveryId], references: [id])
+  saleLineId String
+  saleLine   SaleLine @relation(fields: [saleLineId], references: [id])
+  batchId    String
+  quantity   Float
+}
+
+model Transfer {
+  id                String    @id @default(cuid())
+  fromLocationId    String
+  fromLocation      Location  @relation("transferFrom", fields: [fromLocationId], references: [id])
+  toLocationId      String
+  toLocation        Location  @relation("transferTo", fields: [toLocationId], references: [id])
+  status            String    @default("IN_TRANSIT")
+  createdByUserId   String
+  createdAt         DateTime  @default(now())
+  confirmedByUserId String?
+  confirmedAt       DateTime?
+
+  lines TransferLine[]
+}
+
+model TransferLine {
+  id               String   @id @default(cuid())
+  transferId       String
+  transfer         Transfer @relation(fields: [transferId], references: [id])
+  itemKind         String
+  rawTypeId        String?
+  sortedTypeId     String?
+  productModelId   String?
+  materialId       String?
+  batchId          String?
+  quantitySent     Float
+  quantityReceived Float?
+}
+
+// --- Returns --------------------------------------------------------------
+
+model Return {
+  id                String          @id @default(cuid())
+  party             String
+  customerId        String?
+  customer          Customer?       @relation(fields: [customerId], references: [id])
+  supplierId        String?
+  supplier          Supplier?       @relation(fields: [supplierId], references: [id])
+  retailerBranchId  String?
+  retailerBranch    RetailerBranch? @relation(fields: [retailerBranchId], references: [id])
+  relatedSaleId     String?
+  relatedSale       Sale?           @relation(fields: [relatedSaleId], references: [id])
+  // User-entered date the return actually happened (was createdAt-only).
+  returnDate        DateTime
+  reason            String
+  action            String
+  restockLocationId String?
+  restockLocation   Location?       @relation(fields: [restockLocationId], references: [id])
+  createdByUserId   String
+  createdAt         DateTime        @default(now())
+
+  lines           ReturnLine[]
+  approvalRequest ApprovalRequest?
+}
+
+model ReturnLine {
+  id             String    @id @default(cuid())
+  returnId       String
+  return         Return    @relation(fields: [returnId], references: [id])
+  itemKind       String
+  rawTypeId      String?
+  sortedTypeId   String?
+  productModelId String?
+  materialId     String?
+  batchId        String?
+  saleLineId     String?
+  saleLine       SaleLine? @relation(fields: [saleLineId], references: [id])
+  quantity       Float
+}
+
+// --- Stock counts -----------------------------------------------------
+
+model StockCount {
+  id              String   @id @default(cuid())
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+  itemKindFilter  String?
+  createdByUserId String
+  createdAt       DateTime @default(now())
+
+  lines       CountLine[]
+  adjustments Adjustment[]
+}
+
+model CountLine {
+  id             String     @id @default(cuid())
+  stockCountId   String
+  stockCount     StockCount @relation(fields: [stockCountId], references: [id])
+  itemKind       String
+  rawTypeId      String?
+  sortedTypeId   String?
+  productModelId String?
+  materialId     String?
+  batchId        String?
+  countedQty     Float
+  bookQty        Float
+  variance       Float
+}
+
+model Adjustment {
+  id             String      @id @default(cuid())
+  stockCountId   String?
+  stockCount     StockCount? @relation(fields: [stockCountId], references: [id])
+  transferId     String?
+  itemKind       String
+  rawTypeId      String?
+  sortedTypeId   String?
+  productModelId String?
+  materialId     String?
+  batchId        String?
+  locationId     String
+  qtyDelta       Float
+  reason         String
+  createdAt      DateTime    @default(now())
+
+  approvalRequest ApprovalRequest?
+}
+
+// --- Approvals & audit ----------------------------------------------------
+
+model ApprovalRequest {
+  id            String    @id @default(cuid())
+  kind          String
+  entityType    String
+  entityId      String
+  requestedById String
+  requestedBy   User      @relation("requestedBy", fields: [requestedById], references: [id])
+  requestedAt   DateTime  @default(now())
+  beforeJson    String?
+  afterJson     String?
+  status        String    @default("PENDING")
+  decidedById   String?
+  decidedBy     User?     @relation("decidedBy", fields: [decidedById], references: [id])
+  decidedAt     DateTime?
+  decisionNote  String?
+
+  returnId     String?     @unique
+  return       Return?     @relation(fields: [returnId], references: [id])
+  adjustmentId String?     @unique
+  adjustment   Adjustment? @relation(fields: [adjustmentId], references: [id])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id])
+  action     String
+  entityType String
+  entityId   String
+  beforeJson String?
+  afterJson  String?
+  createdAt  DateTime @default(now())
+}
+
+// --- HR ---------------------------------------------------------------
+
+model Attendance {
+  id             String   @id @default(cuid())
+  workerId       String
+  worker         Worker   @relation(fields: [workerId], references: [id])
+  date           DateTime
+  // PRESENT | ABSENT | HALF_DAY | OFF_DAY | ANNUAL_LEAVE | SICK_LEAVE |
+  // EMERGENCY_LEAVE | PUBLIC_HOLIDAY | MC — see ATTENDANCE_STATUSES.
+  status         String
+  overtimeHours  Float    @default(0)
+  remarks        String?
+  markedByUserId String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([workerId, date])
+}
+
+model PayrollRun {
+  id              String   @id @default(cuid())
+  month           String
+  createdByUserId String
+  createdAt       DateTime @default(now())
+
+  payslips        Payslip[]
+  agentStatements AgentStatement[]
+}
+
+model Payslip {
+  id           String     @id @default(cuid())
+  payrollRunId String
+  payrollRun   PayrollRun @relation(fields: [payrollRunId], references: [id])
+  workerId     String
+  worker       Worker     @relation(fields: [workerId], references: [id])
+  baseAmount   Float
+  deductions   Float
+  overtimePay  Float
+  total        Float
+}
+
+model AgentStatement {
+  id           String     @id @default(cuid())
+  payrollRunId String
+  payrollRun   PayrollRun @relation(fields: [payrollRunId], references: [id])
+  agentId      String
+  agent        Agent      @relation(fields: [agentId], references: [id])
+  totalOwed    Float
+}
+
+// --- Settings / alerts --------------------------------------------------
+
+model Settings {
+  id                      Int   @id @default(1)
+  overtimeRate            Float @default(0)
+  absenceDeduction        Float @default(0)
+  defaultDailyRate        Float @default(0)
+  packingWasteThresholdKg Float @default(0)
+  expiryWarningDays       Int   @default(60)
+  // Next sequence number for Company-source employee IDs (EMP001, EMP002...).
+  // Agency-source workers use Agent.nextSequence instead.
+  companyEmployeeSeq      Int   @default(1)
+  // Next sequence numbers for auto-generated Customer/Supplier IDs (v2).
+  customerSeq             Int   @default(1)
+  supplierSeq             Int   @default(1)
+}
+
+model Alert {
+  id         String    @id @default(cuid())
+  kind       String
+  refType    String
+  refId      String
+  message    String
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
+}
+
+// --- Internal requisitions & dispatch (v2) ---------------------------------
+
+// Sorting/Packing/Logistics requesting raw dates/materials/consumables be
+// replenished. Fulfiller depends on requester: Office fulfills Logistics's
+// requests, Super fulfills Sorting's and Packing's.
+model MaterialRequisition {
+  id                String    @id @default(cuid())
+  requestedByUserId String
+  requestedBy       User      @relation("requisitionRequestedBy", fields: [requestedByUserId], references: [id])
+  itemKind          String
+  rawTypeId         String?
+  rawType           RawType?  @relation(fields: [rawTypeId], references: [id])
+  materialId        String?
+  material          Material? @relation(fields: [materialId], references: [id])
+  quantity          Float
+  status            String    @default("REQUESTED")
+  fulfilledByUserId String?
+  fulfilledBy       User?     @relation("requisitionFulfilledBy", fields: [fulfilledByUserId], references: [id])
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+// Standalone loading-bay dispatch order, not linked to any Sale. Created by
+// Office or Super, picked item-by-item; only Logistics can advance status.
+model DispatchOrder {
+  id              String   @id @default(cuid())
+  createdByUserId String
+  createdBy       User     @relation("dispatchCreatedBy", fields: [createdByUserId], references: [id])
+  status          String   @default("REQUESTED")
+  notes           String?
+  updatedByUserId String?
+  updatedBy       User?    @relation("dispatchUpdatedBy", fields: [updatedByUserId], references: [id])
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  lines DispatchOrderLine[]
+}
+
+model DispatchOrderLine {
+  id              String        @id @default(cuid())
+  dispatchOrderId String
+  dispatchOrder   DispatchOrder @relation(fields: [dispatchOrderId], references: [id])
+  itemKind        String
+  productModelId  String?
+  productModel    ProductModel? @relation(fields: [productModelId], references: [id])
+  sortedTypeId    String?
+  sortedType      SortedType?   @relation(fields: [sortedTypeId], references: [id])
+  rawTypeId       String?
+  rawType         RawType?      @relation(fields: [rawTypeId], references: [id])
+  quantity        Float
+}
+
+// --- Tasks, notes & chat (v2) -----------------------------------------------
+
+// Private per-user tasks/notes/reminders. An urgent task Super pushes to a
+// whole section is materialized as one Task row per active user in that
+// role at creation time (so each person dismisses their own copy) rather
+// than a shared row — keeps the "clears only when they press Done" rule
+// simple without a separate per-recipient completion table.
+model Task {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id])
+  title     String
+  notes     String?
+  urgent    Boolean   @default(false)
+  doneAt    DateTime?
+  createdAt DateTime  @default(now())
+}
+
+// One channel per role (all members of that role + Super); Super can view
+// every channel. Not user-to-user — see ChatMessage.channelRole.
+model ChatMessage {
+  id           String   @id @default(cuid())
+  channelRole  String
+  senderUserId String
+  sender       User     @relation(fields: [senderUserId], references: [id])
+  body         String
+  createdAt    DateTime @default(now())
+}
